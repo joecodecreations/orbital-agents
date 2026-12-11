@@ -86,6 +86,8 @@ async function pollOnce(gen) {
     state.link.error = null;
     state.link.lastPoll = Date.now();
     state.link.lastOk = Date.now();
+    // Paused from the menu bar / tray toggle (or `orbital browser pause`): the bridge holds commands.
+    state.link.bridgePaused = Boolean(data.paused);
     for (const cmd of data.commands || []) dispatch(cmd);
   } finally {
     clearTimeout(timer);

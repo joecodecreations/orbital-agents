@@ -26,6 +26,9 @@ async function refresh() {
   if (!st.enabled) {
     dot.className = "dot wait";
     $("conn").textContent = "paused";
+  } else if (link.connected && link.bridgePaused) {
+    dot.className = "dot wait";
+    $("conn").textContent = "paused (menu bar / tray toggle)";
   } else if (link.connected) {
     dot.className = "dot on";
     $("conn").textContent = "connected";

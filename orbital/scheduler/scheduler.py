@@ -72,6 +72,7 @@ from pathlib import Path
 
 import httpx
 
+from orbital.browser.pause import local_pause_file, read_pause
 from orbital.core.config import Config, load_config
 from orbital.core.logs import get_logger
 from orbital.core.paths import REPO_ROOT
@@ -89,6 +90,7 @@ KILL_GRACE = 10.0
 MIN_EVERY = 10
 DEFAULT_OUTPUT_CAP = 1_000_000
 EVERY_CHOICES = (60, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400)
+BROWSER_PAUSE_TTL = 15.0     # seconds an answer about another machine's browser pause is reused
 
 
 def now_ts() -> float:
@@ -514,6 +516,8 @@ class Scheduler:
         self.started_at = now_ts()
         self.notify_event = threading.Event()
         self.stop_requested = False
+        self._browser_pause: dict[str, tuple[float, bool]] = {}   # node -> (checked at, paused)
+        self._browser_checking: set[str] = set()
         self.reload_registry(force=True)
         self._adopt_after_restart()
 
@@ -563,6 +567,57 @@ class Scheduler:
 
     def paused(self, job: Job) -> bool:
         return not job.enabled or bool((self.settings["jobs"].get(job.id) or {}).get("paused"))
+
+    # ---- browser pause (the menu bar / tray toggle, `orbital browser pause`)
+
+    def browser_nodes(self, job: Job) -> list[str]:
+        """The machines whose Chrome this job drives: jobs.json "browser" on the job or its lane (a node
+        name, a list of them, or true for this machine; false for none). A lane of kind "chrome", or named
+        chrome-*, with no "browser" drives this machine's."""
+        lane = (self.meta.get("lanes") or {}).get(job.lane) or {}
+        raw = job.raw.get("browser", lane.get("browser"))
+        if raw is None:
+            raw = "local" if (lane.get("kind") == "chrome" or job.lane.startswith("chrome-")) else False
+        if raw is True:
+            raw = "local"
+        if isinstance(raw, str):
+            return [raw] if raw.strip() else []
+        if isinstance(raw, list):
+            return [str(name) for name in raw if isinstance(name, str) and name.strip()]
+        return []
+
+    def browser_hold(self, job: Job) -> str | None:
+        """The machine whose browser controller is paused, when this job drives one; else None."""
+        for node in self.browser_nodes(job):
+            if self.browser_paused(node):
+                return node
+        return None
+
+    def browser_paused(self, node: str) -> bool:
+        if node.lower() in ("local", "here", (self.cfg.machine_name or "").lower()):
+            return bool(read_pause(local_pause_file(self.cfg))["paused"])
+        cached = self._browser_pause.get(node)
+        if (cached is None or now_ts() - cached[0] > BROWSER_PAUSE_TTL) and node not in self._browser_checking:
+            # Ask that machine in the background so the loop never waits on the network.
+            self._browser_checking.add(node)
+            threading.Thread(target=self._check_browser_pause, args=(node,), name=f"pause-{node}", daemon=True).start()
+        return bool(cached and cached[1])
+
+    def _check_browser_pause(self, node: str) -> None:
+        paused = False
+        try:
+            from orbital.browser.client import BrowserClient
+
+            info = BrowserClient(node, config=self.cfg, timeout=4, wait_if_paused=False).pause_status()
+            paused = bool(info.get("paused"))
+        except Exception:  # noqa: BLE001 - unreachable or too old to pause: treat as not paused
+            paused = False
+        finally:
+            before = self._browser_pause.get(node)
+            self._browser_pause[node] = (now_ts(), paused)
+            self._browser_checking.discard(node)
+            if before is None or before[1] != paused:
+                self.notify_event.set()
 
     def _adopt_after_restart(self) -> None:
         """A run that was in flight when the scheduler stopped is closed out, never left 'running'."""
@@ -755,6 +810,18 @@ class Scheduler:
                 continue
             if job.lane in busy_lanes:
                 continue
+            record = self.state["jobs"].setdefault(job_id, {})
+            held = self.browser_hold(job)
+            if held:
+                # Stays queued; it starts as soon as that machine's browser controller is resumed.
+                if record.get("browser_paused_on") != held:
+                    record["browser_paused_on"] = held
+                    self.dirty = True
+                    self.info("job held: browser paused", job=job.id, machine=held)
+                continue
+            if record.pop("browser_paused_on", None):
+                self.dirty = True
+                self.info("job released: browser resumed", job=job.id)
             self.queue = [row for row in self.queue if row[0] != job_id]
             self.launch(job, reason)
             busy_lanes.add(job.lane)
@@ -804,7 +871,12 @@ class Scheduler:
                 run.next_measure = now + USAGE_EVERY
                 run.usage = meter.snapshot() or getattr(run, "usage", None)
             if code is None:
-                age = now - run.started
+                last_tick = getattr(run, "last_tick", run.started)
+                run.last_tick = now
+                if self.browser_nodes(run.job) and self.browser_hold(run.job):
+                    # BrowserClient waits through a pause: give the run that time back.
+                    run.paused_s = getattr(run, "paused_s", 0.0) + max(0.0, now - last_tick)
+                age = now - run.started - getattr(run, "paused_s", 0.0)
                 if run.killed_at is None and age > run.job.timeout:
                     run.timed_out = True
                     run.killed_at = now
@@ -935,6 +1007,7 @@ class Scheduler:
                 "state": record.get("state") or "idle",
                 "queued_reason": record.get("queued_reason"),
                 "queue_position": None if queue_index is None else queue_index + 1,
+                "browser_paused_on": record.get("browser_paused_on") if record.get("state") == "queued" else None,
                 "started_at": record.get("started_at") if record.get("state") == "running" else None,
                 "next_run_at": iso(next_at),
                 "last": record.get("last"),

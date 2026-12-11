@@ -20,12 +20,13 @@ def specs(cfg, platform="darwin", tracker_bin=None):
 
 def test_hub_runs_everything_on_macos(make_cfg):
     cfg = make_cfg()
-    assert enabled_names(cfg, "darwin") == ["hub", "satellite", "scheduler", "browser-bridge", "watchdog", "tracker"]
+    assert enabled_names(cfg, "darwin") == ["hub", "satellite", "scheduler", "browser-bridge", "watchdog", "tracker",
+                                            "browser-toggle"]
 
 
 def test_satellite_runs_no_hub_or_scheduler(make_cfg):
     cfg = make_cfg(system__role="satellite", hub__url="http://hub.example:17750")
-    assert enabled_names(cfg, "darwin") == ["satellite", "browser-bridge", "watchdog", "tracker"]
+    assert enabled_names(cfg, "darwin") == ["satellite", "browser-bridge", "watchdog", "tracker", "browser-toggle"]
     reasons = wanted(cfg, "darwin")
     assert reasons["hub"] and reasons["scheduler"]
 
@@ -46,6 +47,32 @@ def test_tracker_left_out_until_installed(make_cfg):
     cfg = make_cfg()
     assert "tracker" not in specs(cfg, tracker_bin=None)
     assert specs(cfg, tracker_bin=Path("/Applications/T.app/Contents/MacOS/OrbitalTracker"))["tracker"].kind == "app"
+
+
+def test_browser_toggle_where_it_runs(make_cfg):
+    cfg = make_cfg()
+    assert "browser-toggle" in enabled_names(cfg, "darwin")
+    assert "browser-toggle" in enabled_names(cfg, "win32")
+    assert "browser-toggle" not in enabled_names(cfg, "linux")
+    assert "browser.toggle = true" in wanted(cfg, "linux")["browser-toggle"]
+    assert "browser-toggle" in enabled_names(make_cfg(browser__toggle=True), "linux")
+    assert wanted(make_cfg(browser__toggle=False), "darwin")["browser-toggle"] == "browser.toggle = false"
+    assert wanted(make_cfg(browser__enabled=False), "win32")["browser-toggle"] == "browser.enabled = false"
+
+
+def test_browser_toggle_mac_app_left_out_until_installed(make_cfg, tmp_path, monkeypatch):
+    cfg = make_cfg()
+    assert "browser-toggle" not in specs(cfg)
+    app = tmp_path / "Orbital Browser Toggle.app" / "Contents" / "MacOS"
+    app.mkdir(parents=True)
+    (app / "OrbitalBrowserToggle").write_text("#!/bin/sh\n")
+    (app / "OrbitalBrowserToggle").chmod(0o755)
+    monkeypatch.setenv("ORBITAL_TOGGLE_APP", str(app.parent.parent))
+    spec = specs(cfg)["browser-toggle"]
+    assert spec.kind == "app" and spec.program == [str(app / "OrbitalBrowserToggle")]
+    plist = plistlib.loads(launchd.render(spec))
+    assert plist["Label"] == "io.orbitalagents.browser-toggle"
+    assert plist["KeepAlive"] == {"SuccessfulExit": False}
 
 
 def test_hub_plist_golden(make_cfg):

@@ -2,7 +2,7 @@
 # (or double-click setup.cmd). The same steps as ./setup on macOS and Linux:
 #
 # 1. finds Python 3.11+ (the py launcher, then python on PATH; offers `winget install Python.Python.3.13`)
-# 2. creates or updates .venv and installs this package (pip install -e ".[dev]")
+# 2. creates or updates .venv and installs this package (pip install -e ".[dev,toggle]"; toggle = the tray pause switch)
 # 3. puts an `orbital` command in %USERPROFILE%\.local\bin (and adds that folder to your user PATH)
 # 4. runs the setup wizard: `orbital setup <your arguments>`
 #
@@ -103,7 +103,7 @@ $current = if (Test-Path $Stamp) { (Get-Content $Stamp -Raw).Trim() } else { "" 
 if ($current -ne $WantStamp -or -not (Test-Path $VenvOrbital)) {
     Say "installing packages into .venv (a minute the first time)..."
     Act $VenvPython @("-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--upgrade", "pip")
-    Act $VenvPython @("-m", "pip", "install", "--quiet", "--disable-pip-version-check", "-e", "$Repo[dev]")
+    Act $VenvPython @("-m", "pip", "install", "--quiet", "--disable-pip-version-check", "-e", "$Repo[dev,toggle]")
     if (-not $DryRun) { Set-Content -Path $Stamp -Value $WantStamp -NoNewline }
     Ok "packages installed"
 } else {

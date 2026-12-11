@@ -6,9 +6,9 @@
 Bridge: `python -m orbital.browser.server` (or `orbital browser serve`). Extension: browser-extension/.
 """
 
-from orbital.browser.client import BrowserClient, BrowserError
+from orbital.browser.client import BrowserClient, BrowserError, BrowserPaused
 from orbital.browser.nodes import Node, NodeError, list_nodes, resolve_node
 
 SERVICE = "orbital-browser-bridge"
 
-__all__ = ["SERVICE", "BrowserClient", "BrowserError", "Node", "NodeError", "list_nodes", "resolve_node"]
+__all__ = ["SERVICE", "BrowserClient", "BrowserError", "BrowserPaused", "Node", "NodeError", "list_nodes", "resolve_node"]

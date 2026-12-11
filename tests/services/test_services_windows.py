@@ -14,7 +14,7 @@ from orbital.services import spec as spec_mod
 from orbital.services import windows, winrun
 from orbital.services.ops import Ops, Result
 
-NAMES = ["hub", "satellite", "scheduler", "browser-bridge", "watchdog"]
+NAMES = ["hub", "satellite", "scheduler", "browser-bridge", "watchdog", "browser-toggle"]
 NS = {"t": windows.TASK_NS}
 
 
@@ -98,6 +98,12 @@ def test_windows_specs_use_scripts_python_and_semicolon_path(make_cfg, homes, tm
     specs = spec_mod.build_specs(cfg, platform="win32", repo=repo, path_value="C:\\v;C:\\Windows", tracker_bin=None)
     assert [s.name for s in specs] == NAMES          # no tracker on Windows
     assert specs[0].program[0].endswith("python.exe")
+    toggle = specs[-1]
+    assert toggle.name == "browser-toggle" and toggle.kind == "app"
+    assert toggle.program[1:] == ["-m", "orbital.browser.toggle"]
+    (repo / ".venv" / "Scripts" / "pythonw.exe").write_text("")
+    specs = spec_mod.build_specs(cfg, platform="win32", repo=repo, path_value="C:\\v", tracker_bin=None)
+    assert specs[-1].program[0].endswith("pythonw.exe"), "the tray app opens no console window"
 
 
 def test_install_registers_tasks_and_runs_them(make_cfg, homes, fake_exec):
@@ -191,7 +197,7 @@ def test_role_change_and_uninstall(make_cfg, homes, fake_exec):
     assert {o.name for o in outcomes if o.message.startswith("removed")} == {"hub", "scheduler"}
     assert "orbital-hub" not in registered and not (svc_dir(home) / "orbital-hub.json").exists()
     out = services.uninstall(sat, ops=ops_with(fake), platform="win32", home=home)
-    assert {o.name for o in out} == {"satellite", "browser-bridge", "watchdog"}
+    assert {o.name for o in out} == {"satellite", "browser-bridge", "watchdog", "browser-toggle"}
     assert not registered and not list(svc_dir(home).glob("orbital-*"))
 
 
@@ -323,3 +329,14 @@ def test_winrun_detach_then_stop(tmp_path):
     while time.monotonic() < deadline and winrun.pid_alive(state["pid"]):
         time.sleep(0.1)
     assert not winrun.pid_alive(state["pid"])
+
+
+def test_winrun_app_that_quits_stays_quit_but_a_crash_restarts(tmp_path):
+    quit_spec = _spec(tmp_path, "print('bye')", kind="app")
+    sleeps: list[float] = []
+    assert winrun.supervise(quit_spec, max_runs=3, sleep=sleeps.append) == 0
+    assert sleeps == [], "Quit (exit 0) is not restarted"
+    crash = _spec(tmp_path, "import sys; sys.exit(1)", kind="app")
+    sleeps = []
+    assert winrun.supervise(crash, max_runs=2, sleep=sleeps.append) == 1
+    assert sleeps == [winrun.THROTTLE]

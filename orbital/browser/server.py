@@ -20,9 +20,19 @@ Agent API (Bearer ORBITAL_BROWSER_TOKEN for every caller that is not this machin
                                         into the staged folder so `upload_file` can use it
     GET  /files?path=   POST /files/read {path}   list / fetch files in ~/Downloads or staged/
     POST /purge_staged {max_age_s?}     delete staged files
+    GET  /pause_status                  is the browser controller paused here? {paused, since, until, by, reason}
+    POST /pause {minutes?, by?, reason?}   pause: page commands get 423 until resumed (or `minutes` pass)
+    POST /resume {by?}                  resume
+
+Pause. While paused, every page command is refused at once with HTTP 423 {"paused": true, "pause": {...}}
+and nothing reaches Chrome; commands already running finish. BrowserClient waits through a pause and
+retries, so scripts carry on where they were once it is resumed. The pause is saved in
+data/browser/pause.json, so it survives a restart, and any machine with the browser token (directly
+or through the hub relay) can pause or resume it: that is how a stuck pause is cleared from elsewhere.
 
 The bridge's own endpoints are also actions on /command (BRIDGE_ACTIONS: bridge_status, network,
-endpoints, events, export, clear, stage, files, files_read, purge_staged, health). The hub relay
+endpoints, events, export, clear, stage, files, files_read, purge_staged, health, pause_status, pause,
+resume). The hub relay
 POST /v1/satellites/{id}/browser/<command> always forwards to POST /command {action: <command>, params},
 so those work through the hub too.
 
@@ -58,6 +68,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from orbital import __version__
 from orbital.browser.capture import EventLog, build_endpoint_catalog, filter_network, redact
+from orbital.browser.pause import PAUSE_FILE, PauseSwitch, paused_message
 from orbital.core import net
 from orbital.core.config import Config, load_config
 from orbital.core.logs import get_logger
@@ -67,11 +78,14 @@ SERVICE = "orbital-browser-bridge"
 VERSION = __version__
 ACTION_RE = re.compile(r"^[a-z][a-z0-9_]{0,47}$")
 BRIDGE_ROUTES = {"health", "status", "command", "result", "network", "endpoints", "events", "export",
-                 "clear", "stage", "files", "purge_staged"}
+                 "clear", "stage", "files", "purge_staged", "pause", "resume", "pause_status"}
 # Answered by the bridge itself, also through POST /command {action, params}. That is how the hub
 # relay (which always forwards to /command) reaches them. "status" there is the extension's own status.
 BRIDGE_ACTIONS = ("health", "bridge_status", "network", "endpoints", "events", "export", "clear", "stage",
-                  "files", "files_read", "purge_staged")
+                  "files", "files_read", "purge_staged", "pause_status", "pause", "resume")
+# Extension actions that still answer while paused: they read the extension's state and touch no page.
+PAUSE_EXEMPT = frozenset({"status"})
+PAUSED_HTTP = 423
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 EXT_CONNECTED_S = 30.0          # extension counts as connected if it polled this recently
 MAX_LONG_POLL_MS = 25_000
@@ -199,7 +213,9 @@ class BridgeState:
         self.ext_info: dict[str, Any] = {}
         self.instances: dict[str, float] = {}
         self.was_connected = False
-        self.counters = {"commands": 0, "commands_failed": 0, "commands_timed_out": 0, "events_in": 0, "staged_files": 0}
+        self.counters = {"commands": 0, "commands_failed": 0, "commands_timed_out": 0, "events_in": 0, "staged_files": 0,
+                         "commands_refused_paused": 0}
+        self.pause = PauseSwitch(settings.data_dir / PAUSE_FILE, log=log, machine=settings.machine)
 
     # ── extension side ──
     def extension_connected(self) -> bool:
@@ -227,14 +243,24 @@ class BridgeState:
         with self.cv:
             self.polling_now += 1
             try:
-                while not self.queue:
+                # Answer early when the pause flips, so the extension's popup shows it at once.
+                was_paused = self.pause.paused
+                while True:
+                    paused = self.pause.paused
+                    if paused != was_paused or self._deliverable(paused):
+                        break
                     remaining = deadline - time.time()
                     if remaining <= 0:
                         break
                     self.cv.wait(timeout=min(remaining, 1.0))
                 out = []
-                while self.queue and len(out) < 10:
-                    cmd = self.queue.popleft()
+                paused = self.pause.paused
+                for cmd in list(self.queue):
+                    if len(out) >= 10:
+                        break
+                    if paused and cmd["action"] not in PAUSE_EXEMPT:
+                        continue
+                    self.queue.remove(cmd)
                     meta = self.pending.get(cmd["id"])
                     if meta is not None:
                         meta["delivered_at"] = time.time()
@@ -243,6 +269,11 @@ class BridgeState:
                 return out
             finally:
                 self.polling_now -= 1
+
+    def _deliverable(self, paused: bool) -> bool:
+        if not paused:
+            return bool(self.queue)
+        return any(cmd["action"] in PAUSE_EXEMPT for cmd in self.queue)
 
     def put_result(self, body: dict) -> None:
         cid = str(body.get("id") or "")
@@ -322,6 +353,27 @@ class BridgeState:
                 return "pending", None
             return "unknown", None
 
+    def refuse_queued(self, info: dict) -> int:
+        """A pause started: commands still waiting for the extension are answered 'paused' and dropped."""
+        with self.cv:
+            dropped = [cmd for cmd in self.queue if cmd["action"] not in PAUSE_EXEMPT]
+            for cmd in dropped:
+                self.queue.remove(cmd)
+            for cmd in dropped:
+                meta = self.pending.get(cmd["id"])
+                if meta is None:
+                    continue
+                result = {"id": cmd["id"], "ok": False, "paused": True, "pause": info,
+                          "error": paused_message(info, self.settings.machine)}
+                if meta.get("waiting"):
+                    meta["result"] = result
+                else:
+                    self.pending.pop(cmd["id"], None)
+                    self.results[cmd["id"]] = {"result": result, "at": time.time()}
+            self.counters["commands_refused_paused"] += len(dropped)
+            self.cv.notify_all()
+            return len(dropped)
+
     def clear(self) -> None:
         with self.cv:
             self.events.clear()
@@ -349,6 +401,7 @@ class BridgeState:
             in_flight = sum(1 for m in self.pending.values() if m["delivered_at"] is not None)
             return {
                 "extension": ext,
+                "pause": self.pause.info(),
                 "queue": {"waiting": len(self.queue), "in_flight": in_flight, "stored_results": len(self.results)},
                 "capture": {"events": len(self.events), "events_in": self.counters["events_in"],
                             "log_file": str(self.event_log.path), "log_bytes": self.event_log.size(),
@@ -550,7 +603,11 @@ class BridgeServer:
         if not isinstance(params, dict):
             raise HttpError(400, "params must be a JSON object")
         if action in BRIDGE_ACTIONS:
-            return self.bridge_action(action, params)
+            return self.bridge_action(action, params, caller=caller)
+        if action not in PAUSE_EXEMPT:
+            refused = self.refuse_if_paused(action, caller=caller, local=local)
+            if refused is not None:
+                return refused
         s = self.settings
         t = s.command_timeout if timeout is None else float(timeout)
         t = max(0.5, min(t, s.max_command_timeout))
@@ -561,6 +618,10 @@ class BridgeServer:
         outcome, result = self.state.wait_result(cid, t)
         ms = int((time.time() - started) * 1000)
         fields = {"action": action, "id": cid, "ms": ms, "remote": not local, "caller": caller}
+        if outcome == "ok" and result is not None and result.get("paused"):
+            self.log.info("command refused: paused", extra={"fields": {**fields, "queued": True}})
+            return PAUSED_HTTP, {"ok": False, "id": cid, "action": action, "paused": True,
+                                 "pause": result.get("pause"), "error": result.get("error")}
         if outcome == "ok" and result is not None:
             ok = bool(result.get("ok"))
             if not ok:
@@ -585,7 +646,34 @@ class BridgeServer:
                      "error": f"no result within {t:g} s; the command may still finish (GET /result/{cid})"}
 
     # ── answered by the bridge itself ──
-    def bridge_action(self, name: str, args: dict) -> tuple[int, dict]:
+    def refuse_if_paused(self, action: str, *, caller: str = "", local: bool = True) -> tuple[int, dict] | None:
+        info = self.state.pause.info()
+        if not info["paused"]:
+            return None
+        with self.state.lock:
+            self.state.counters["commands_refused_paused"] += 1
+        self.log.info("command refused: paused", extra={"fields": {"action": action, "remote": not local, "caller": caller}})
+        return PAUSED_HTTP, {"ok": False, "action": action, "paused": True, "pause": info,
+                             "error": paused_message(info, self.settings.machine)}
+
+    def pause_payload(self, args: dict, *, paused: bool, caller: str = "") -> tuple[int, dict]:
+        minutes = args.get("minutes")
+        if minutes in ("", None):
+            minutes = None
+        try:
+            info = self.state.pause.set(paused, minutes=None if minutes is None else float(minutes),
+                                        by=str(args.get("by") or ""), reason=str(args.get("reason") or ""),
+                                        caller=caller)
+        except (TypeError, ValueError) as exc:
+            raise HttpError(400, str(exc)) from None
+        if paused:
+            info["refused_queued"] = self.state.refuse_queued(info)
+        else:
+            with self.state.cv:
+                self.state.cv.notify_all()
+        return 200, {"ok": True, **info}
+
+    def bridge_action(self, name: str, args: dict, caller: str = "") -> tuple[int, dict]:
         table: dict[str, Callable[[dict], tuple[int, dict]]] = {
             "health": lambda a: (200, self.health_payload()),
             "bridge_status": lambda a: (200, self.status_payload()),
@@ -598,12 +686,15 @@ class BridgeServer:
             "files": self.list_files,
             "files_read": self.read_file,
             "purge_staged": self.purge_payload,
+            "pause_status": lambda a: (200, {"ok": True, **self.state.pause.info()}),
+            "pause": lambda a: self.pause_payload(a, paused=_truthy(a.get("paused", True)), caller=caller),
+            "resume": lambda a: self.pause_payload(a, paused=False, caller=caller),
         }
         return table[name](args or {})
 
     def health_payload(self) -> dict:
         return {"ok": True, "service": SERVICE, "extension_connected": self.state.extension_connected(),
-                "version": VERSION, "machine": self.settings.machine}
+                "version": VERSION, "machine": self.settings.machine, "paused": self.state.pause.paused}
 
     def status_payload(self) -> dict:
         s = self.settings
@@ -923,6 +1014,11 @@ def _make_handler(bridge: BridgeServer) -> type[BaseHTTPRequestHandler]:
             if path == "/status":
                 return 200, bridge.status_payload()
 
+            if path in ("/pause_status", "/pause") and method == "GET":
+                return bridge.bridge_action("pause_status", args, caller=self._client_ip())
+            if path in ("/pause", "/resume") and method == "POST":
+                return bridge.bridge_action(path.strip("/"), args, caller=self._client_ip())
+
             if path == "/command" and method == "POST":
                 params = body.get("params", body.get("args", {})) or {}
                 return bridge.run_command(body.get("action", ""), params, timeout=body.get("timeout"),
@@ -978,7 +1074,7 @@ def _make_handler(bridge: BridgeServer) -> type[BaseHTTPRequestHandler]:
             if path == "/ext/commands" and method == "GET":
                 st.note_poll(query)
                 cmds = st.take_commands(_int(query.get("wait_ms"), 0, 0, MAX_LONG_POLL_MS))
-                return 200, {"commands": cmds}
+                return 200, {"commands": cmds, "paused": st.pause.paused}
             if path == "/ext/results" and method == "POST":
                 st.put_result(self._json())
                 return 200, {"ok": True}
@@ -1006,6 +1102,12 @@ def _make_handler(bridge: BridgeServer) -> type[BaseHTTPRequestHandler]:
             return bridge.stage_done(dest, size)
 
     return Handler
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() not in ("0", "false", "no", "off", "")
 
 
 def _int(value: Any, default: int, lo: int, hi: int) -> int:

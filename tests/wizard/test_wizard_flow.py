@@ -97,7 +97,9 @@ def test_satellite_join_flow(run_wizard, homes):
     assert cfg_file["system"]["role"] == "satellite"
     assert cfg_file["hub"]["url"] == f"http://lab-mac.example.ts.net:{TEST_PORTS['hub']}"
     assert cfg_file["scheduler"]["enabled"] is False
-    assert deps.called("install_services")[0][1] == ("satellite", "browser-bridge", "watchdog")
+    installed = deps.called("install_services")[0][1]
+    # The tray / menu bar pause toggle joins them where it runs (macOS and Windows; Linux by opt-in).
+    assert tuple(n for n in installed if n != "browser-toggle") == ("satellite", "browser-bridge", "watchdog")
     assert deps.called("join")[0][2] == "join-token-abcdefghijklmnop"
     assert ("restart", ("satellite",)) in deps.calls
     assert deps.called("heartbeat")

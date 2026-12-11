@@ -9,7 +9,8 @@ exits with an error. So windows.py writes a run spec (argv, env, working folder,
 the task, and this supervisor:
 
 - sets the environment, appends the child's stdout/stderr to the log file, hides its console window;
-- restarts a daemon 10 s after it exits (launchd KeepAlive / systemd Restart=always);
+- restarts a daemon 10 s after it exits (launchd KeepAlive / systemd Restart=always); an app (the tray
+  toggle) only when it crashed, so Quit keeps it closed until the next sign-in;
 - runs an interval service (the watchdog) once every `interval` seconds;
 - puts the child in a job object that kills it (and anything it started) when the supervisor ends, so
   `schtasks /End` or `taskkill` never leaves an orphaned hub behind;
@@ -171,6 +172,8 @@ def supervise(spec: dict, *, max_runs: int | None = None, sleep=time.sleep, thro
                      last_run_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
         if max_runs is not None and runs >= max_runs:
             break
+        if spec.get("kind") == "app" and code == 0:
+            break            # a GUI app the user quit stays quit until the next sign-in (launchd SuccessfulExit)
         sleep(interval if interval else throttle)
     return code
 

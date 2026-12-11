@@ -21,6 +21,8 @@ dependencies = [
 dev = ["pytest>=8", "pytest-asyncio>=0.23"]
 # Direct Apple push from the hub (notifications.apns = true): ES256 provider tokens and HTTP/2.
 push = ["cryptography>=42", "httpx[http2]>=0.27"]
+# The Windows / Linux tray toggle that pauses browser automations (python -m orbital.browser.toggle).
+toggle = ["pystray>=0.19", "pillow>=10"]
 
 [project.scripts]
 orbital = "orbital.cli.main:main"

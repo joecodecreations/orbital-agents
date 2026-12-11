@@ -13,14 +13,23 @@
 Every page action goes to the agent session's own Chrome window (session "main" unless you pass
 `session=`), so it never lands in the window you are using. `call(action, **params)` runs any
 extension action by name (see `status()["extension"]` or the README for the list).
+
+Pause. When someone pauses the browser controller on that machine (menu bar / tray toggle, or
+`orbital browser pause`), page commands are refused with HTTP 423. By default the client then waits,
+checking every few seconds, and sends the command again once it is resumed, so a script carries on
+where it was. `wait_if_paused=False` raises BrowserPaused instead; `pause_wait=SECONDS` (or
+ORBITAL_BROWSER_PAUSE_WAIT) caps the wait.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import os
+import sys
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 
@@ -31,7 +40,9 @@ from orbital.core.secrets import Secrets
 # Bridge endpoint -> the action name the bridge answers through POST /command (the hub relay's path).
 _HUB_ACTIONS = {"status": "bridge_status", "health": "health", "network": "network", "endpoints": "endpoints",
                 "events": "events", "export": "export", "clear": "clear", "stage": "stage", "files": "files",
-                "files/read": "files_read", "purge_staged": "purge_staged"}
+                "files/read": "files_read", "purge_staged": "purge_staged", "pause_status": "pause_status",
+                "pause": "pause", "resume": "resume"}
+PAUSE_POLL_S = 3.0
 
 
 class BrowserError(RuntimeError):
@@ -43,6 +54,22 @@ class BrowserError(RuntimeError):
         self.payload = payload or {}
 
 
+class BrowserPaused(BrowserError):
+    """The browser controller on that machine is paused (HTTP 423). `.pause` is its switch."""
+
+    @property
+    def pause(self) -> dict:
+        p = self.payload or {}
+        return p.get("pause") or (p.get("satellite") or {}).get("pause") or {}
+
+
+def _default_pause_notice(node: str, info: dict) -> None:
+    by = f" by {info['by']}" if info.get("by") else ""
+    hint = "orbital browser resume" + ("" if node in ("local", "custom") else f" --node {node}")
+    print(f"orbital browser: the browser controller on {node} is paused{by}; waiting for it to be resumed "
+          f"(menu bar / tray toggle, or `{hint}`)", file=sys.stderr, flush=True)
+
+
 class BrowserClient:
     """Drive Chrome on one node. `node` is "local" or a satellite's name, machine or id.
 
@@ -52,7 +79,8 @@ class BrowserClient:
 
     def __init__(self, node: str | Node = "local", *, session: str | None = None, timeout: float = 60.0,
                  via: str = "auto", token: str | None = None, url: str | None = None,
-                 home: str | None = None, config: Config | None = None):
+                 home: str | None = None, config: Config | None = None, wait_if_paused: bool = True,
+                 pause_wait: float | None = None, on_pause: Callable[[str, dict], None] | None = None):
         self.cfg = config or load_config(home)
         self.secrets = Secrets(self.cfg.paths)
         if url:
@@ -71,6 +99,15 @@ class BrowserClient:
         self.timeout = float(timeout)
         self.token = token if token is not None else self.secrets.get("ORBITAL_BROWSER_TOKEN")
         self._route: str | None = None
+        self.wait_if_paused = wait_if_paused
+        env_wait = os.environ.get("ORBITAL_BROWSER_PAUSE_WAIT", "").strip()
+        if pause_wait is None and env_wait:
+            try:
+                pause_wait = float(env_wait)
+            except ValueError:
+                pause_wait = None
+        self.pause_wait = pause_wait if pause_wait and pause_wait > 0 else None
+        self.on_pause = on_pause or _default_pause_notice
 
     def __repr__(self) -> str:
         return f"BrowserClient(node={self.node.name!r}, url={self.node.url!r})"
@@ -155,6 +192,9 @@ class BrowserClient:
             raise BrowserError(f"HTTP {r.status_code}: {r.text[:300]}", status=r.status_code) from None
         if not isinstance(data, dict):
             data = {"ok": r.status_code < 400, "result": data}
+        if r.status_code == 423 or (data.get("paused") is True and data.get("ok") is False):
+            raise BrowserPaused(str(data.get("error") or "the browser controller is paused"),
+                                status=r.status_code, payload=data)
         if r.status_code >= 400 or data.get("ok") is False:
             raise BrowserError(str(data.get("error") or data.get("detail") or f"HTTP {r.status_code}"),
                                status=r.status_code, payload=data)
@@ -168,11 +208,58 @@ class BrowserClient:
         if self.session and "session" not in params and "tabId" not in params:
             params["session"] = self.session
         t = float(timeout if timeout is not None else self.timeout)
-        data = self._request("POST", "/command", body={"action": action, "params": params, "timeout": t},
-                             timeout=t + 15)
-        return data.get("result")
+        body = {"action": action, "params": params, "timeout": t}
+        while True:
+            try:
+                data = self._request("POST", "/command", body=body, timeout=t + 15)
+                return data.get("result")
+            except BrowserPaused as exc:
+                if not self.wait_if_paused:
+                    raise
+                self.wait_until_resumed(exc.pause)
 
     command = call
+
+    # ── pause ─────────────────────────────────────────────────────
+
+    def pause_status(self) -> dict:
+        """{paused, since, until, by, reason, ...} for this node's browser controller."""
+        return self._request("GET", "/pause_status", timeout=10)
+
+    def pause(self, *, minutes: float | None = None, by: str | None = None, reason: str | None = None) -> dict:
+        """Pause this node's browser controller (until resumed, or for `minutes`)."""
+        body = {"by": by or "", "reason": reason or ""}
+        if minutes:
+            body["minutes"] = float(minutes)
+        return self._request("POST", "/pause", body=body, timeout=15)
+
+    def resume(self, *, by: str | None = None) -> dict:
+        return self._request("POST", "/resume", body={"by": by or ""}, timeout=15)
+
+    def wait_until_resumed(self, info: dict | None = None) -> None:
+        """Block while this node is paused (BrowserPaused when pause_wait runs out)."""
+        started = time.time()
+        told = False
+        while True:
+            if not told:
+                try:
+                    self.on_pause(self.node.name, info or {})
+                except Exception:  # noqa: BLE001 - a notice must never stop the wait
+                    pass
+                told = True
+            if self.pause_wait is not None and time.time() - started >= self.pause_wait:
+                raise BrowserPaused(f"the browser controller on {self.node.name} stayed paused for "
+                                    f"{self.pause_wait:g} s", status=423, payload={"pause": info or {}})
+            time.sleep(PAUSE_POLL_S)
+            try:
+                info = self.pause_status()
+            except BrowserPaused as exc:
+                info = exc.pause
+                continue
+            except BrowserError:
+                continue          # bridge restarting or unreachable for a moment: keep waiting
+            if not info.get("paused"):
+                return
 
     def health(self) -> dict:
         return self._request("GET", "/health", timeout=10)

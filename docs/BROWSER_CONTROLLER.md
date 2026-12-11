@@ -43,6 +43,31 @@ The bridge listens on `browser.bridge_port` (default 7703) from `~/.orbital-agen
 
 A second Chrome profile on the same machine needs its own bridge: `orbital --home ~/.orbital-agents-2 browser serve --port 7713`, and set that profile's extension to 7713. Two profiles polling one bridge take each other's commands; `orbital browser status` warns when it sees that.
 
+## Pause
+
+Pause stops agents and scheduled feeds from driving Chrome on a machine without stopping anything:
+
+- **Menu bar (macOS) / tray (Windows)**: the Orbital Browser Toggle ([apps/browser-toggle](../apps/browser-toggle/README.md)).
+  Pause this machine (until resumed, or for 15 min to 12 h), see every other machine's switch, and
+  pause or resume any of them.
+- **Terminal**: `orbital browser pause [--for 30m] [--reason TEXT]`, `orbital browser resume`,
+  `orbital browser paused` (every machine), `--node NAME` for another machine, `--all` for all of them.
+
+While paused, the bridge refuses page commands with HTTP 423 `{"paused": true, "pause": {...}}` and
+nothing reaches Chrome (the extension's own `status` still answers; commands already running finish).
+`BrowserClient` and `orbital browser` wait, checking every few seconds, and send the command once it is
+resumed, so scripts carry on where they were (`wait_if_paused=False` raises `BrowserPaused`;
+`ORBITAL_BROWSER_PAUSE_WAIT=SECONDS` caps the wait). The scheduler keeps a paused machine's browser jobs
+queued and starts them on resume, and the time a running browser job spends paused does not count toward
+its timeout. A job's machines come from `"browser"` on the job or its lane in jobs.json (a machine name, a
+list, or `true` for this machine); a lane of kind `chrome` (or named `chrome-*`) without one means this machine.
+
+The switch is saved in `data/browser/pause.json`, so it survives restarts. Any machine with the fleet's
+browser token can flip any machine's switch, directly or through the hub (`/pause`, `/resume`,
+`/pause_status` on the bridge; the actions `pause`, `resume`, `pause_status` through the relay), so a
+pause left on where you are not can be cleared from anywhere. The extension's popup shows
+"paused (menu bar / tray toggle)" while it is on.
+
 ## Use it here
 
 ```bash
@@ -151,7 +176,7 @@ Anyone who can call a bridge can act in your logged-in tabs. The defaults keep t
 - **Network capture** is off by default; while off, nothing is injected into the pages you browse. When on, credential values (Authorization, Cookie and other token, session, key or password headers, matching query parameters, form fields and JSON keys) are replaced with `[redacted]` before anything is stored. `browser.capture_secrets = true` turns redaction off; avoid it.
 - **Files.** Staged uploads live in `~/.orbital-agents/data/browser/staged/` and are deleted after `browser.staged_max_age_hours` (24) or when the folder passes `browser.staged_max_mb` (2000). `/files` reads only that folder and `~/Downloads` (`browser.read_roots`).
 - **Logs** (`logs/browser-bridge.log`) record each command's action, id, duration, success and caller address; never its parameters, page contents, results or tokens.
-- **Pause** the extension (Options → **Take commands from the bridge**) whenever you do not want agents driving your browser.
+- **Pause** browser automations from the menu bar or tray toggle (or `orbital browser pause`) whenever you do not want agents driving your browser; the extension's own switch (Options → **Take commands from the bridge**) also works but only on that one Chrome.
 
 The agent skill (`skills/orbital-browser`) tells agents to ask you before taking control of your browser unless you already approved it for the task, and never to enter passwords or payment details, solve CAPTCHAs, or send, post, buy or delete without your explicit yes.
 

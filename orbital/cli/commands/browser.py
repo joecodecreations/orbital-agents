@@ -14,6 +14,9 @@
     orbital browser upload "input[type=file]" ./photo.jpg
     orbital browser stage ./video.mp4             copy a file to the node (prints its path there)
     orbital browser command <action> '<json params>'   any extension action
+    orbital browser pause [--for 30m] [--all]     pause browser automations (they wait, then carry on)
+    orbital browser resume [--all]                resume (also clears a pause left on from another machine)
+    orbital browser paused                        every machine's pause switch
 
 Page commands act in the agent session's own Chrome window (`--session NAME`, default "main").
 Results print as JSON. Exit codes: 0 ok, 1 the command failed, 3 the bridge could not be reached.
@@ -56,6 +59,18 @@ def register(p: argparse.ArgumentParser) -> None:
     sp.add_argument("--port", type=int, default=None, help="override browser.bridge_port")
     sp.add_argument("--bind", choices=["loopback", "tailscale"], default=None, help="override browser.bind")
 
+    sp = add("pause", "pause the browser controller: page commands wait until it is resumed")
+    sp.add_argument("--for", dest="duration", default=None, metavar="TIME",
+                    help="resume by itself after 15m, 2h, 1d or N minutes (default: until resumed)")
+    sp.add_argument("--reason", default="", help="shown to whoever looks at the switch")
+    sp.add_argument("--all", action="store_true", help="every machine with a browser controller")
+    sp.add_argument("--by", default=None, help=argparse.SUPPRESS)
+
+    sp = add("resume", "resume the browser controller (works on a pause set from any machine)")
+    sp.add_argument("--all", action="store_true", help="every machine with a browser controller")
+    sp.add_argument("--by", default=None, help=argparse.SUPPRESS)
+
+    add("paused", "the pause switch of every machine's browser controller")
     add("status", "bridge and extension status")
     add("nodes", "browser nodes: this machine and satellites with a browser")
     add("tabs", "list open tabs")
@@ -178,6 +193,74 @@ def _print_status(data: dict) -> None:
         print(f"windows     {len(sessions)} agent session(s): " + (", ".join(s.get("session", "?") for s in sessions) or "none"))
 
 
+def _when(stamp: str | None) -> str:
+    if not stamp:
+        return "-"
+    from datetime import datetime
+
+    try:
+        return datetime.fromisoformat(stamp).astimezone().strftime("%b %d %H:%M")
+    except ValueError:
+        return stamp
+
+
+def _paused(args) -> int:
+    from orbital.browser.pause import fleet_status
+
+    data = fleet_status()
+    if args.json:
+        _print(data)
+        return 0
+    names = [(row["machine"] + " (here)") if row["kind"] == "local" else row["name"] for row in data["nodes"]]
+    w = max([7] + [len(n) for n in names]) + 1
+    print(f"{'MACHINE':{w}} {'STATE':11} {'SINCE':13} {'UNTIL':13} BY")
+    for row, name in zip(data["nodes"], names):
+        if not row["reachable"]:
+            state = "offline" if row.get("error") == "offline" else "unreachable"
+        elif not row["supported"]:
+            state = "too old"
+        else:
+            state = "PAUSED" if row["paused"] else "running"
+        p = row.get("pause") or {}
+        print(f"{name:{w}} {state:11} {_when(p.get('since')):13} {_when(p.get('until')):13} {p.get('by') or ''}")
+    if data.get("hub_error"):
+        print(f"\n(other machines unavailable: {data['hub_error']})")
+    return 0
+
+
+def _pause(args, paused: bool) -> int:
+    from orbital.browser.pause import parse_duration, set_all, set_pause, who
+    from orbital.core.config import load_config
+
+    cfg = load_config()
+    by = args.by or who("cli", cfg)
+    minutes = None
+    if paused:
+        try:
+            minutes = parse_duration(args.duration)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+    word = "paused" if paused else "resumed"
+    if args.all:
+        rows = set_all(paused, minutes=minutes, by=by, reason=getattr(args, "reason", ""), cfg=cfg)
+        if args.json:
+            _print(rows)
+        else:
+            for r in rows:
+                print(f"{r['name']:22} {word if r['ok'] else 'FAILED: ' + str(r.get('error'))}")
+        return 0 if all(r["ok"] or r.get("error") == "offline" for r in rows) else EXIT_FAILED
+    info = set_pause(args.node, paused, minutes=minutes, by=by, reason=getattr(args, "reason", ""), cfg=cfg,
+                     timeout=min(args.timeout, 15))
+    if args.json:
+        _print(info)
+    else:
+        where = info.get("machine") or args.node
+        extra = f" until {_when(info.get('until'))}" if info.get("until") else (" until resumed" if paused else "")
+        print(f"browser controller on {where}: {word}{extra}")
+    return 0
+
+
 def _client(args):
     from orbital.browser import BrowserClient
 
@@ -236,6 +319,10 @@ def run(args) -> int:
     try:
         if cmd == "nodes":
             return _nodes(args)
+        if cmd == "paused":
+            return _paused(args)
+        if cmd in ("pause", "resume"):
+            return _pause(args, cmd == "pause")
         b = _client(args)
         if cmd == "status":
             data = b.status()

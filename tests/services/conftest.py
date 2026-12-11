@@ -49,6 +49,7 @@ def homes(tmp_path, monkeypatch):
     monkeypatch.setenv("ORBITAL_LAUNCHCTL", "/usr/bin/false")      # belt and braces: never the real one
     monkeypatch.setenv("ORBITAL_SYSTEMCTL", "/usr/bin/false")
     monkeypatch.setenv("ORBITAL_TRACKER_APP", str(tmp_path / "no-tracker.app"))
+    monkeypatch.setenv("ORBITAL_TOGGLE_APP", str(tmp_path / "no-toggle.app"))
     for key in SAFE_ENV:
         monkeypatch.delenv(key, raising=False)
     logs.reset_for_tests()

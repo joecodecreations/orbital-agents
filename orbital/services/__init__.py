@@ -32,6 +32,7 @@ from orbital.services.spec import (
     health_url,
     platform_name,
     service_path,
+    toggle_missing,
     tracker_missing,
     wanted,
 )
@@ -123,10 +124,15 @@ def install(cfg: Config, *, ops: Ops | None = None, platform: str | None = None,
         notes.append("The tracker app isn't installed yet, so its login item was skipped. Build it "
                      "(apps/tracker/scripts/build.sh && apps/tracker/scripts/install.sh), then run "
                      "`orbital services install` again.")
+    if toggle_missing(cfg, platform, home) and (not names or "browser-toggle" in names):
+        notes.append("The menu bar browser toggle isn't installed yet, so its login item was skipped. Build "
+                     "and install it with apps/browser-toggle/scripts/install.sh.")
     if remove_unwanted and not names:
         keep = {s.name for s in specs}
         if tracker_missing(cfg, platform, home):
             keep.add("tracker")          # leave an existing tracker item alone until the app is back
+        if toggle_missing(cfg, platform, home):
+            keep.add("browser-toggle")
         for name in be.installed_names():
             if name in SERVICE_NAMES and name not in keep:
                 ok, msg = be.uninstall(name)

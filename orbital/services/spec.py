@@ -9,6 +9,9 @@ plist, a systemd user unit or a Task Scheduler task; nothing here touches the sy
     browser-bridge  python -m orbital.browser.server       browser.enabled
     watchdog        python -m orbital.scheduler.watchdog   watchdog.enabled, every interval_seconds (one pass per run)
     tracker         the installed tracker app's binary     macOS, tracker.enabled, app installed
+    browser-toggle  menu bar / tray pause switch           browser.enabled and browser.toggle; macOS: the
+                    (macOS: Orbital Browser Toggle.app;    app installed (apps/browser-toggle/scripts/install.sh);
+                    else python -m orbital.browser.toggle) Linux only with browser.toggle = true
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ LABEL_PREFIX = "io.orbitalagents."
 UNIT_PREFIX = "orbital-"
 
 # Order matters: install brings the hub up before the things that talk to it.
-SERVICE_NAMES = ("hub", "satellite", "scheduler", "browser-bridge", "watchdog", "tracker")
+SERVICE_NAMES = ("hub", "satellite", "scheduler", "browser-bridge", "watchdog", "tracker", "browser-toggle")
 
 MODULES = {
     "hub": "orbital.hub",
@@ -45,10 +48,14 @@ DESCRIPTIONS = {
     "browser-bridge": "Orbital Agents Browser Controller bridge",
     "watchdog": "Orbital Agents watchdog (health checks, restarts, log trimming)",
     "tracker": "Orbital Agents - Agent Satellite Tracker",
+    "browser-toggle": "Orbital Browser Toggle (pause / resume browser automations)",
 }
 
 # Same names the satellite's capability check uses (orbital/satellite/join.py).
 TRACKER_APP_GLOBS = ("*Agent Satellite Tracker*.app", "Orbital Agents*Tracker*.app")
+
+TOGGLE_APP_GLOBS = ("Orbital Browser Toggle*.app",)
+TOGGLE_MODULE = "orbital.browser.toggle"
 
 AGENT_CLIS = ("claude", "codex", "grok", "gemini")
 
@@ -141,6 +148,37 @@ def tracker_binary(home: Path | None = None) -> Path | None:
     return _bundle_binary(app)
 
 
+def find_toggle_app(home: Path | None = None) -> Path | None:
+    """The installed menu bar toggle (~/Applications first, then /Applications)."""
+    home = Path(home) if home else Path.home()
+    override = os.environ.get("ORBITAL_TOGGLE_APP")
+    if override:
+        p = Path(override).expanduser()
+        return p if p.exists() else None
+    for folder in (home / "Applications", Path("/Applications")):
+        for pattern in TOGGLE_APP_GLOBS:
+            for hit in sorted(glob.glob(str(folder / pattern))):
+                return Path(hit)
+    return None
+
+
+def toggle_binary(home: Path | None = None) -> Path | None:
+    app = find_toggle_app(home)
+    if app is None:
+        return None
+    if app.is_file():
+        return app
+    return _bundle_binary(app)
+
+
+def _windowless(python: str) -> str:
+    """pythonw.exe next to python.exe, so the tray app opens no console window."""
+    p = Path(python)
+    if p.name.lower() == "python.exe" and p.with_name("pythonw.exe").exists():
+        return str(p.with_name("pythonw.exe"))
+    return python
+
+
 def service_path(home: Path | None = None, repo: Path = REPO_ROOT, extra: list[str] | None = None,
                  platform: str | None = None) -> str:
     """PATH for services. launchd starts with a bare PATH, so agent CLIs (often installed with npm,
@@ -219,6 +257,15 @@ def wanted(cfg: Config, platform: str | None = None) -> dict[str, str]:
         out["tracker"] = "tracker.enabled = false"
     else:
         out["tracker"] = ""
+    toggle = cfg.get("browser.toggle", None)
+    if not cfg.get("browser.enabled", True):
+        out["browser-toggle"] = "browser.enabled = false"
+    elif toggle is False:
+        out["browser-toggle"] = "browser.toggle = false"
+    elif plat == "linux" and toggle is not True:
+        out["browser-toggle"] = "the tray toggle runs on Linux only with browser.toggle = true"
+    else:
+        out["browser-toggle"] = ""
     return out
 
 
@@ -253,6 +300,17 @@ def build_specs(cfg: Config, *, platform: str | None = None, python: str | None 
                                      working_dir=cfg.paths.home, kind="app",
                                      description=DESCRIPTIONS[name], health_url=health_url(cfg, name)))
             continue
+        if name == "browser-toggle":
+            if platform_name(platform) == "macos":
+                binary = toggle_binary(home)
+                if not binary:
+                    continue
+                program = [str(binary)]
+            else:
+                program = [_windowless(python) if platform_name(platform) == "windows" else python, "-m", TOGGLE_MODULE]
+            specs.append(ServiceSpec(name=name, program=program, env=dict(env), log_path=log,
+                                     working_dir=cfg.paths.home, kind="app", description=DESCRIPTIONS[name]))
+            continue
         program = [python, "-m", MODULES[name]]
         if name == "watchdog":
             specs.append(ServiceSpec(name=name, program=program, env=dict(env), log_path=log,
@@ -264,6 +322,12 @@ def build_specs(cfg: Config, *, platform: str | None = None, python: str | None 
                                  kind="daemon", description=DESCRIPTIONS[name],
                                  health_url=health_url(cfg, name)))
     return specs
+
+
+def toggle_missing(cfg: Config, platform: str | None = None, home: Path | None = None) -> bool:
+    """True when the macOS menu bar toggle should run here but its app isn't installed."""
+    return (platform_name(platform) == "macos" and "browser-toggle" in enabled_names(cfg, platform)
+            and toggle_binary(home) is None)
 
 
 def tracker_missing(cfg: Config, platform: str | None = None, home: Path | None = None) -> bool:
